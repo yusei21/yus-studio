@@ -1158,10 +1158,11 @@ dependencies = [
 
 [[package]]
 name = "yus-studio"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "axum",
  "chrono",
+ "libc",
  "reqwest",
  "rusqlite",
  "serde",

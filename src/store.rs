@@ -185,6 +185,50 @@ impl Store {
         )?;
         tx.commit()
     }
+    pub fn edit_project(
+        &mut self,
+        p: &Project,
+        name: &str,
+        brief: &str,
+        workspace: &str,
+    ) -> rusqlite::Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "UPDATE projects SET name=?,brief=?,workspace=? WHERE id=?",
+            params![name, brief, workspace, p.id],
+        )?;
+        if brief != p.brief || workspace != p.workspace {
+            for (i, step) in workflow::plan().iter().enumerate() {
+                tx.execute("UPDATE tasks SET prompt=?,state='pending',verified=0,session_id=NULL,model=NULL,run_id=NULL,output='',updated_at=? WHERE project_id=? AND position=?",params![workflow::prompt(brief,step),now(),p.id,i as i64])?;
+            }
+        }
+        tx.execute(
+            "INSERT INTO activity(project_id,message,created_at) VALUES (?,?,?)",
+            params![p.id, "Projeto editado", now()],
+        )?;
+        tx.commit()
+    }
+    pub fn delete_project(&mut self, id: &str) -> rusqlite::Result<()> {
+        // Explicit deletes also support legacy databases without CASCADE.
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM tasks WHERE project_id=?", [id])?;
+        tx.execute("DELETE FROM activity WHERE project_id=?", [id])?;
+        tx.execute("DELETE FROM projects WHERE id=?", [id])?;
+        tx.commit()
+    }
+    pub fn cancel_run(&mut self, t: &Task) -> rusqlite::Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("UPDATE tasks SET state='stopped',verified=0,output=substr(output || char(10) || 'Execução cancelada. Revise alterações parciais.', -48000),updated_at=? WHERE id=? AND state='running'",params![now(),t.id])?;
+        tx.execute(
+            "INSERT INTO activity(project_id,message,created_at) VALUES (?,?,?)",
+            params![
+                t.project_id,
+                format!("Execução cancelada: {}", t.title),
+                now()
+            ],
+        )?;
+        tx.commit()
+    }
     pub fn set_workspace(&self, id: &str, path: &str) -> rusqlite::Result<()> {
         self.conn.execute(
             "UPDATE projects SET workspace=? WHERE id=?",

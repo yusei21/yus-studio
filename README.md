@@ -1,4 +1,4 @@
-# YUS Studio 0.3.0
+# YUS Studio 0.4.0
 
 Workspace web local em Rust (Axum/Tokio/SQLite), com catálogo do [YUS](https://github.com/yusei21/yus), execução de agentes de código e revisão humana.
 
@@ -58,3 +58,16 @@ python3 test/smoke_pipeline.py
 A integração usa fixtures locais que simulam CLI/servidor, sem contas ou download de modelos reais.
 
 MIT. Consulte [NOTICE.md](NOTICE.md) para atribuição ao YUS original.
+
+## Gerenciamento de projetos (0.4.0)
+
+No painel do projeto:
+
+- **Editar projeto** muda nome, descrição e diretório. Alterações no escopo ou diretório redefinem as etapas; o código não é removido.
+- **Reiniciar pipeline** limpa os resultados das etapas e preserva os arquivos. Clique em Executar projeto para começar novamente.
+- **Cancelar execução** interrompe o agente local e impede o início da próxima etapa. Alterações parciais permanecem; revise antes de continuar. No Unix, o Studio envia sinais ao grupo do processo. Processos que se desvincularam ou gerações no servidor Ollama podem continuar.
+- **Excluir projeto** exige confirmar o nome. Por padrão, exclui somente o registro e histórico do Studio. A segunda opção move a pasta para `.yus-studio-trash/` dentro de `YUS_WORKSPACE_ROOT`, sem apagar permanentemente os arquivos. Restaure manualmente a pasta se necessário.
+- **Abrir pasta** solicita a abertura no gerenciador de arquivos do sistema (no Linux, `xdg-open`).
+- **Executar aplicativo** detecta executáveis Rust e scripts npm `dev`/`start` na raiz e nas subpastas convencionais `backend`, `frontend`, `web` e `app`. Permite instalar dependências Node separadamente, iniciar/parar processos, escolher a porta e acompanhar stdout/stderr. Revise o código antes de executá-lo. A porta é repassada por `PORT`, e para Vite também por argumento; outros aplicativos podem ignorá-la. Consulte os logs para confirmar o endereço. Os logs do aplicativo são mantidos em memória durante a sessão do Studio, enquanto os logs das etapas de IA permanecem no SQLite.
+
+O Studio não publica o código automaticamente. A disponibilidade real do agente depende da autenticação no CLI e da conta do usuário. 

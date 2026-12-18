@@ -60,6 +60,13 @@ pub fn checked_path(runtime: &Runtime, workspace: &str) -> Result<PathBuf, Strin
     {
         return Err("Informe uma subpasta de projeto, sem .. ou / na raiz.".into());
     }
+    if relative
+        .components()
+        .next()
+        .is_some_and(|c| c.as_os_str() == ".yus-studio-trash")
+    {
+        return Err("A lixeira é reservada ao Studio.".into());
+    }
     let mut path = base;
     // Reject symlinks rather than following them across the boundary.
     for component in relative.components() {
@@ -358,8 +365,69 @@ fn event(provider: &str, line: &str, completed: &mut bool, failed: &mut bool) ->
                         .to_owned(),
                 )
             }
-            "assistant" => Some("Claude enviou atualização.".into()),
-            "system" => Some("Sessão Claude iniciada.".into()),
+            "assistant" => {
+                let lines: Vec<String> = data["message"]["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|part| match part["type"].as_str() {
+                        Some("text") => part["text"].as_str().map(str::to_owned),
+                        Some("tool_use") => {
+                            let name = part["name"].as_str().unwrap_or("ferramenta");
+                            let detail = match name {
+                                "Bash" => part["input"]["command"].as_str(),
+                                "Read" | "Write" | "Edit" | "MultiEdit" => {
+                                    part["input"]["file_path"].as_str()
+                                }
+                                "Glob" | "Grep" => part["input"]["pattern"].as_str(),
+                                _ => None,
+                            };
+                            Some(format!(
+                                "Claude: {name}{}",
+                                detail
+                                    .map(|d| format!(
+                                        " — {}",
+                                        d.chars().take(1000).collect::<String>()
+                                    ))
+                                    .unwrap_or_default()
+                            ))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                if lines.is_empty() {
+                    None
+                } else {
+                    Some(lines.join("\n"))
+                }
+            }
+            "user" => {
+                let lines: Vec<String> = data["message"]["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|part| part["type"] == "tool_result")
+                    .map(|part| {
+                        format!(
+                            "Ferramenta retornou {}",
+                            if part["is_error"].as_bool() == Some(true) {
+                                "erro"
+                            } else {
+                                "resultado"
+                            }
+                        )
+                    })
+                    .collect();
+                if lines.is_empty() {
+                    None
+                } else {
+                    Some(lines.join("\n"))
+                }
+            }
+            "system" if data["subtype"] == "init" => Some("Sessão Claude iniciada.".into()),
+            "system" if data["subtype"] == "status" => data["status"]
+                .as_str()
+                .map(|status| format!("Claude: {status}")),
             _ => None,
         }
     }
@@ -436,6 +504,7 @@ pub async fn execute<F: FnMut(&str)>(
     cwd: &Path,
     prompt: &str,
     require_test: bool,
+    mut cancel: tokio::sync::watch::Receiver<bool>,
     mut log: F,
 ) -> Result<(), String> {
     let mut command = Command::new(binary(provider));
@@ -453,6 +522,10 @@ pub async fn execute<F: FnMut(&str)>(
         ]);
     } else {
         return Err("Provedor de agente inválido.".into());
+    }
+    crate::process::isolate(&mut command);
+    if *cancel.borrow() {
+        return Err("Execução cancelada.".into());
     }
     let mut child = command
         .current_dir(cwd)
@@ -497,7 +570,46 @@ pub async fn execute<F: FnMut(&str)>(
         }
         Ok(())
     };
-    timeout(Duration::from_secs(900), run).await.map_err(|_| {
-        "Tempo limite de 15 minutos; confira o processo antes de repetir.".to_string()
-    })?
+    let result = tokio::select! {
+        result=timeout(Duration::from_secs(900),run)=>match result {
+            Ok(r)=>r,Err(_)=>Err("Tempo limite de 15 minutos; confira o processo antes de repetir.".into())
+        },
+        _=crate::process::cancelled(&mut cancel)=>Err("Execução cancelada pelo usuário.".into()),
+    };
+    if result.is_err() {
+        crate::process::terminate(&mut child).await;
+    }
+    result
+}
+#[cfg(test)]
+mod log_tests {
+    use super::*;
+    #[test]
+    fn claude_emits_actions_not_repeated_system_messages() {
+        let mut done = false;
+        let mut failed = false;
+        assert!(
+            event(
+                "claude",
+                r#"{"type":"system","subtype":"hook_progress"}"#,
+                &mut done,
+                &mut failed
+            )
+            .is_none()
+        );
+        assert!(
+            event(
+                "claude",
+                r#"{"type":"system","subtype":"init"}"#,
+                &mut done,
+                &mut failed
+            )
+            .unwrap()
+            .contains("iniciada")
+        );
+        let log=event("claude",r#"{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"private"},{"type":"text","text":"Vou criar o arquivo."},{"type":"tool_use","name":"Write","input":{"file_path":"src/main.rs"}}]}}"#,&mut done,&mut failed).unwrap();
+        assert!(
+            log.contains("Vou criar") && log.contains("src/main.rs") && !log.contains("private")
+        );
+    }
 }

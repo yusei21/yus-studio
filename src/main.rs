@@ -1,4 +1,6 @@
 mod engine;
+mod launcher;
+mod process;
 mod runtime;
 mod store;
 mod workflow;
@@ -15,7 +17,7 @@ use runtime::Runtime;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    collections::HashSet,
+    collections::HashMap,
     path::PathBuf,
     sync::{Arc, Mutex},
 };
@@ -26,7 +28,9 @@ struct App {
     store: Arc<Mutex<Store>>,
     runtime: Runtime,
     actions: Arc<tokio::sync::Mutex<()>>,
-    jobs: Arc<Mutex<HashSet<String>>>,
+    jobs: Arc<Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>>,
+    launches: launcher::Launches,
+    db_path: PathBuf,
 }
 struct Error(StatusCode, String);
 impl IntoResponse for Error {
@@ -190,7 +194,7 @@ async fn create(
     Ok((StatusCode::CREATED, Json(db.project(&p.id)?.unwrap())))
 }
 fn active(app: &App, id: &str) -> bool {
-    app.jobs.lock().unwrap().contains(id)
+    app.jobs.lock().unwrap().contains_key(id)
 }
 async fn project(State(app): State<App>, Path(id): Path<String>) -> Api {
     let db = app.db()?;
@@ -251,6 +255,7 @@ async fn run_one(
     t: &Task,
     model: Option<&str>,
     cwd: Option<&std::path::Path>,
+    mut cancel: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), String> {
     // Each stage uses the same project directory. Preserve previous generated plans in context.
     let prompt = {
@@ -304,7 +309,8 @@ async fn run_one(
         if t.position == 2 || t.position == 3 {
             Err("Ollama é textual: use Codex ou Claude para implementar e executar testes.".into())
         } else {
-            match app.runtime.generate(model.unwrap_or(""), &prompt).await {
+            match tokio::select! {r=app.runtime.generate(model.unwrap_or(""), &prompt)=>r, _=process::cancelled(&mut cancel)=>Err("Solicitação Ollama cancelada; o servidor pode continuar gerando.".into())}
+            {
                 Ok(text) => {
                     append(app, &t.id, &text);
                     Ok(())
@@ -319,9 +325,14 @@ async fn run_one(
         } else {
             None
         };
-        let result = engine::execute(&t.provider, cwd, &prompt, t.position == 3, |line| {
-            append(app, &t.id, line)
-        })
+        let result = engine::execute(
+            &t.provider,
+            cwd,
+            &prompt,
+            t.position == 3,
+            cancel.clone(),
+            |line| append(app, &t.id, line),
+        )
         .await;
         match (result,before) {
             (Ok(()),Some(before))=>match engine::code_snapshot(cwd).await {
@@ -332,6 +343,13 @@ async fn run_one(
             (result,_)=>result
         }
     };
+    if *cancel.borrow() {
+        app.db()
+            .map_err(|_| "Banco indisponível.")?
+            .cancel_run(t)
+            .map_err(|e| e.to_string())?;
+        return Err("Execução cancelada.".into());
+    }
     let summary = match &result {
         Ok(()) => {
             "Execução confirmada. Revise os resultados e arquivos antes de aprovar.".to_owned()
@@ -351,10 +369,22 @@ fn schedule(
     model: Option<String>,
     cwd: Option<PathBuf>,
 ) {
-    app.jobs.lock().unwrap().insert(p.id.clone());
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    app.jobs.lock().unwrap().insert(p.id.clone(), tx);
     tokio::spawn(async move {
         for task in tasks {
-            let result = run_one(&app, &p, &task, model.as_deref(), cwd.as_deref()).await;
+            if *rx.borrow() {
+                break;
+            }
+            let result = run_one(
+                &app,
+                &p,
+                &task,
+                model.as_deref(),
+                cwd.as_deref(),
+                rx.clone(),
+            )
+            .await;
             if let Err(e) = result {
                 if let Ok(mut db) = app.db() {
                     if let Ok(Some(current)) = db.task(&task.id) {
@@ -379,7 +409,7 @@ async fn run_project(
     Json(body): Json<Value>,
 ) -> Api {
     let _guard = app.actions.lock().await;
-    if !app.jobs.lock().unwrap().is_empty() {
+    if !app.jobs.lock().unwrap().is_empty() || launcher::busy(&app.launches) {
         return Err(conflict(
             "Já existe uma execução no Studio. Aguarde a conclusão.",
         ));
@@ -467,7 +497,7 @@ async fn action(
             }
         }
         "launch" => {
-            if !app.jobs.lock().unwrap().is_empty() {
+            if !app.jobs.lock().unwrap().is_empty() || launcher::busy(&app.launches) {
                 return Err(conflict("Já existe uma execução no Studio."));
             }
             if !unlocked || !matches!(t.state.as_str(), "pending" | "failed" | "stopped") {
@@ -565,6 +595,181 @@ async fn action(
     }
     Ok(Json(json!(app.task(&id)?)))
 }
+async fn manage(State(app): State<App>, Path(id): Path<String>, Json(body): Json<Value>) -> Api {
+    let _guard = app.actions.lock().await;
+    let p = app.db()?.project(&id)?.ok_or_else(missing)?;
+    let verb = body["action"].as_str().unwrap_or("");
+    if verb == "cancel" {
+        let jobs = app.jobs.lock().unwrap();
+        let tx = jobs
+            .get(&id)
+            .ok_or_else(|| conflict("Nenhuma execução ativa."))?;
+        tx.send_replace(true);
+        return Ok(Json(json!({"cancel_requested":true})));
+    }
+    if verb == "open_folder" {
+        let cwd = engine::checked_path(&app.runtime, &p.workspace).map_err(|e| bad(&e))?;
+        if !cwd.is_dir() {
+            return Err(bad("Pasta ainda não existe."));
+        }
+        let mut cmd = tokio::process::Command::new(if cfg!(target_os = "macos") {
+            "open"
+        } else if cfg!(windows) {
+            "explorer"
+        } else {
+            "xdg-open"
+        });
+        let mut child = cmd.arg(&cwd).spawn().map_err(|e| {
+            runtime_error(format!(
+                "Não foi possível abrir a pasta: {e}. Caminho: {}",
+                cwd.display()
+            ))
+        })?;
+        tokio::spawn(async move {
+            let _ = child.wait().await;
+        });
+        return Ok(Json(json!({"path":cwd})));
+    }
+    if !app.jobs.lock().unwrap().is_empty() || launcher::busy(&app.launches) {
+        return Err(conflict(
+            "Interrompa as execuções antes de gerenciar projetos.",
+        ));
+    }
+    let tasks = app.db()?.tasks(&id)?;
+    if tasks.iter().any(|t| {
+        matches!(
+            t.state.as_str(),
+            "session" | "uncertain" | "running" | "launching"
+        )
+    }) {
+        return Err(conflict(
+            "Resolva as sessões anteriores antes de continuar.",
+        ));
+    }
+    match verb {
+        "edit" => {
+            let name = validate(body["name"].as_str().unwrap_or("").into(), 100, true)?;
+            let brief = validate(body["brief"].as_str().unwrap_or("").into(), 4000, true)?;
+            let workspace = validate(body["workspace"].as_str().unwrap_or("").into(), 500, true)?;
+            engine::checked_path(&app.runtime, &workspace).map_err(|e| bad(&e))?;
+            if (brief != p.brief || workspace != p.workspace) && body["reset_confirmed"] != true {
+                return Err(conflict("Confirme a redefinição das etapas."));
+            }
+            app.db()?.edit_project(&p, &name, &brief, &workspace)?;
+        }
+        "restart" => {
+            if body["confirmed"] != true {
+                return Err(bad("Confirmação necessária."));
+            }
+            if let Some(t) = tasks.first() {
+                app.db()?.reopen_from(t)?;
+            }
+        }
+        "delete" => {
+            if body["confirmation"].as_str() != Some(&p.name) {
+                return Err(bad("Digite o nome exato do projeto."));
+            }
+            let mut moved = None;
+            if body["move_files"] == true {
+                let cwd = engine::checked_path(&app.runtime, &p.workspace).map_err(|e| bad(&e))?;
+                if cwd.exists() {
+                    let root = app
+                        .runtime
+                        .root
+                        .as_ref()
+                        .unwrap()
+                        .canonicalize()
+                        .map_err(|e| runtime_error(e.to_string()))?;
+                    let trash = root.join(".yus-studio-trash");
+                    let protected = [
+                        std::env::current_dir().ok(),
+                        std::env::current_exe().ok(),
+                        app.db_path.canonicalize().ok(),
+                    ];
+                    if cwd == root
+                        || cwd.starts_with(&trash)
+                        || protected.into_iter().flatten().any(|x| x.starts_with(&cwd))
+                    {
+                        return Err(bad("Diretório protegido."));
+                    }
+                    for other in app.db()?.projects()? {
+                        if other["id"] == id {
+                            continue;
+                        }
+                        if let Some(path) = other["workspace"].as_str() {
+                            if let Ok(o) = engine::checked_path(&app.runtime, path) {
+                                if o.starts_with(&cwd) || cwd.starts_with(&o) {
+                                    return Err(conflict(
+                                        "Diretório compartilhado com outro projeto.",
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    if std::fs::symlink_metadata(&trash).is_ok_and(|m| m.file_type().is_symlink()) {
+                        return Err(bad("Lixeira inválida."));
+                    }
+                    std::fs::create_dir_all(&trash).map_err(|e| runtime_error(e.to_string()))?;
+                    let destination = trash.join(format!("{}-{}", p.id, uuid::Uuid::new_v4()));
+                    std::fs::rename(&cwd, &destination)
+                        .map_err(|e| runtime_error(e.to_string()))?;
+                    moved = Some((cwd, destination));
+                }
+            }
+            if let Err(e) = app.db()?.delete_project(&id) {
+                if let Some((old, new)) = &moved {
+                    let _ = std::fs::rename(new, old);
+                }
+                return Err(e.into());
+            }
+            launcher::forget(&app.launches, &id);
+            return Ok(Json(
+                json!({"deleted":true,"trash":moved.map(|(_,dest)|dest)}),
+            ));
+        }
+        _ => return Err(bad("Ação inválida.")),
+    }
+    Ok(Json(json!({"ok":true})))
+}
+async fn app_status(State(app): State<App>, Path(id): Path<String>) -> Api {
+    let p = app.db()?.project(&id)?.ok_or_else(missing)?;
+    let cwd = engine::checked_path(&app.runtime, &p.workspace).map_err(|e| bad(&e))?;
+    Ok(Json(launcher::status(&app.launches, &id, &cwd)))
+}
+async fn app_action(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Api {
+    let _guard = app.actions.lock().await;
+    let p = app.db()?.project(&id)?.ok_or_else(missing)?;
+    let cwd = engine::checked_path(&app.runtime, &p.workspace).map_err(|e| bad(&e))?;
+    let profile = body["profile"].as_str().unwrap_or("");
+    if body["action"] == "stop" {
+        launcher::stop(&app.launches, &id, profile).map_err(|e| bad(&e))?;
+    } else {
+        if !app.jobs.lock().unwrap().is_empty() {
+            return Err(conflict("Aguarde a execução do agente."));
+        }
+        if body["confirmed"] != true {
+            return Err(bad("Confirme a execução de código local."));
+        }
+        let port = body["port"]
+            .as_u64()
+            .filter(|x| (1024..=65535).contains(x))
+            .ok_or_else(|| bad("Porta inválida."))? as u16;
+        launcher::start(
+            &app.launches,
+            &id,
+            &cwd,
+            profile,
+            port,
+            body["action"].as_str().unwrap_or(""),
+        )
+        .map_err(|e| bad(&e))?;
+    }
+    Ok(Json(launcher::status(&app.launches, &id, &cwd)))
+}
 fn router(app: App) -> Router {
     Router::new()
         .route("/", get(index))
@@ -575,6 +780,8 @@ fn router(app: App) -> Router {
         .route("/api/projects", get(projects).post(create))
         .route("/api/projects/{id}", get(project))
         .route("/api/projects/{id}/run", post(run_project))
+        .route("/api/projects/{id}/manage", post(manage))
+        .route("/api/projects/{id}/app", get(app_status).post(app_action))
         .route("/api/projects/{id}/files", get(files))
         .route("/api/projects/{id}/preview", get(preview))
         .route("/api/tasks/{id}/{verb}", post(action))
@@ -611,7 +818,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         store: Arc::new(Mutex::new(Store::open(&file)?)),
         runtime,
         actions: Arc::new(tokio::sync::Mutex::new(())),
-        jobs: Arc::new(Mutex::new(HashSet::new())),
+        jobs: Arc::new(Mutex::new(HashMap::new())),
+        launches: Default::default(),
+        db_path: PathBuf::from(&file),
     };
     let port = std::env::var("PORT")
         .unwrap_or_else(|_| "4173".into())

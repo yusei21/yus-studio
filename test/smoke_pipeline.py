@@ -8,12 +8,13 @@ def run():
         root = pathlib.Path(temp)
         fake = root / "fake-codex"
         fake.write_text("""#!/usr/bin/env python3
-import json, pathlib, sys
+import json, pathlib, sys, time
 if '--version' in sys.argv:
  print('codex fixture 1');sys.exit(0)
 assert sys.argv[1:5] == ['exec','--json','--sandbox','workspace-write']
 prompt=sys.argv[-1]
 print(json.dumps({'type':'turn.started'}),flush=True)
+if 'CANCEL_FIXTURE' in prompt: time.sleep(30)
 if 'Papel: code-architect' in prompt and 'Nesta etapa, implemente' in prompt:
  pathlib.Path('src').mkdir(exist_ok=True)
  pathlib.Path('src/main.rs').write_text('fn main() { println!("ok"); }')
@@ -112,6 +113,54 @@ print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':
                 if not mix['active']:break
                 time.sleep(.1)
             assert mix['tasks'][1]['verified'] and 'Ollama fixture result' in mix['tasks'][1]['output']
+            # Management: edit regenerates prompts; restart preserves files.
+            assert request(path+"/manage",{"action":"edit","name":"DevHub2","brief":"Novo escopo","workspace":p["workspace"],"reset_confirmed":True})[0]==200
+            _,data=request(path)
+            assert data["project"]["name"]=="DevHub2" and all("Novo escopo" in t["prompt"] for t in data["tasks"])
+            assert request(path+"/manage",{"action":"restart","confirmed":True})[0]==200
+            assert (ws/p["workspace"]/"src/main.rs").exists()
+            # Start a real minimal Rust app (no dependencies) and stop it.
+            app_root=ws/p["workspace"]
+            (app_root/"Cargo.toml").write_text('[package]\nname="fixture-app"\nversion="0.1.0"\nedition="2021"\n')
+            (app_root/"src/main.rs").write_text('fn main(){println!("app fixture running");std::thread::sleep(std::time::Duration::from_secs(30));}')
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1",0)); app_port=sock.getsockname()[1]
+            assert request(path+"/app")[1]["profiles"][0]["id"]=="root-rust"
+            assert request(path+"/app",{"action":"start","profile":"root-rust","port":app_port,"confirmed":True})[0]==200
+            for _ in range(100):
+                app=request(path+"/app")[1]["profiles"][0]
+                if "app fixture running" in app["logs"]:break
+                time.sleep(.1)
+            else:raise RuntimeError(app)
+            assert request(path+"/manage",{"action":"delete","confirmation":"DevHub2"})[0]==409
+            assert request(path+"/app",{"action":"stop","profile":"root-rust"})[0]==200
+            for _ in range(100):
+                app=request(path+"/app")[1]["profiles"][0]
+                if app["state"]=="stopped":break
+                time.sleep(.1)
+            else:raise RuntimeError(app)
+            assert request(path+"/manage",{"action":"delete","confirmation":"wrong"})[0]==400
+            status,deleted=request(path+"/manage",{"action":"delete","confirmation":"DevHub2","move_files":True})
+            assert status==200 and pathlib.Path(deleted["trash"],"src/main.rs").exists() and not app_root.exists()
+            assert request(path)[0]==404
+            # Record-only deletion preserves local files.
+            assert request(path2+"/manage",{"action":"delete","confirmation":"Mix"})[0]==200
+            assert (ws/p2["workspace"]).is_dir()
+            _,p3=request("/api/projects",{"name":"Cancel","brief":"CANCEL_FIXTURE"})
+            path3="/api/projects/"+p3["id"]
+            assert request(path3+"/run",{"provider":"codex"})[0]==200
+            for _ in range(100):
+                _,d=request(path3)
+                if d["tasks"][0]["state"]=="running":break
+                time.sleep(.05)
+            assert request(path3+"/manage",{"action":"cancel"})[0]==200
+            for _ in range(100):
+                _,d=request(path3)
+                if not d["active"]:break
+                time.sleep(.1)
+            assert d["tasks"][0]["state"]=="stopped" and not d["tasks"][0]["verified"]
+            assert d["tasks"][1]["state"]=="pending"
+            print("Management, real Rust app launch, cancellation and recoverable deletion OK.")
             print("Claude CLI and Ollama HTTP fixtures OK.")
             print("Pipeline OK: detected CLI, auto Git, real subprocess transport, six stages, logs, preview, approval, reopen and failure gate.")
         finally:server.terminate();server.wait(timeout=10);ollama.shutdown();ollama.server_close()

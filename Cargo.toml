@@ -1,6 +1,6 @@
 [package]
 name = "yus-studio"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 description = "Local web workspace for the YUS agent ecosystem"
 license = "MIT"
@@ -17,3 +17,6 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
