@@ -122,7 +122,14 @@ async fn catalog() -> Json<Value> {
     Json(workflow::catalog())
 }
 async fn config(State(app): State<App>) -> Json<Value> {
-    Json(json!({"runtime":app.runtime.configured()}))
+    Json(
+        json!({"runtime": app.runtime.configured() || app.runtime.available("ollama"),
+        "providers": [
+            {"id":"claude","name":"Claude Code","configured":app.runtime.available("claude"),"needs_workspace":true},
+            {"id":"codex","name":"OpenAI Codex","configured":app.runtime.available("codex"),"needs_workspace":true},
+            {"id":"ollama","name":"Ollama (local)","configured":app.runtime.available("ollama"),"needs_workspace":false,"model":app.runtime.ollama_model}
+        ]}),
+    )
 }
 async fn projects(State(app): State<App>) -> Api {
     Ok(Json(json!(app.db()?.projects()?)))
@@ -162,7 +169,7 @@ async fn project(State(app): State<App>, Path(id): Path<String>) -> Api {
 async fn action(
     State(app): State<App>,
     Path((id, verb)): Path<(String, String)>,
-    Json(_): Json<Value>,
+    Json(body): Json<Value>,
 ) -> Api {
     // Serialize mutations, including the asynchronous runtime invocation.
     let _guard = app.actions.lock().await;
@@ -175,12 +182,74 @@ async fn action(
         )
     };
     match verb.as_str() {
+        "provider" => {
+            if !matches!(t.state.as_str(), "pending" | "stopped" | "failed") {
+                return Err(conflict("Não é possível trocar o provedor desta etapa."));
+            }
+            let provider = body["provider"]
+                .as_str()
+                .filter(|p| matches!(*p, "claude" | "codex" | "ollama"))
+                .ok_or_else(|| bad("Provedor inválido."))?;
+            if provider != t.provider {
+                app.db()?.select_provider(&t, provider)?;
+            }
+        }
         "launch" => {
-            if !app.runtime.configured() {
+            if !app.runtime.available(&t.provider) {
                 return Err(conflict("Runtime não configurado."));
             }
-            if !unlocked || !matches!(t.state.as_str(), "pending" | "stopped") {
+            if !unlocked || !matches!(t.state.as_str(), "pending" | "stopped" | "failed") {
                 return Err(conflict("Aprovação anterior ou estado da tarefa inválido."));
+            }
+            if t.provider == "ollama" {
+                let model = app
+                    .runtime
+                    .ollama_model
+                    .clone()
+                    .ok_or_else(|| conflict("Configure OLLAMA_MODEL."))?;
+                {
+                    let mut db = app.db()?;
+                    db.set_model(&t, &model)?;
+                    db.set(
+                        &t,
+                        "running",
+                        "Gerando resposta local...",
+                        None,
+                        Some("Geração Ollama iniciada"),
+                    )?;
+                }
+                let background = app.clone();
+                let task = t.clone();
+                tokio::spawn(async move {
+                    let result = background.runtime.generate(&model, &task.prompt).await;
+                    // Only an active generation may publish its output.
+                    if let Ok(mut db) = background.db() {
+                        if let Ok(Some(current)) = db.task(&task.id) {
+                            if current.state == "running" {
+                                let saved = match result {
+                                    Ok(output) => db.set(
+                                        &current,
+                                        "generated",
+                                        &output,
+                                        None,
+                                        Some("Resposta Ollama recebida"),
+                                    ),
+                                    Err(error) => db.set(
+                                        &current,
+                                        "failed",
+                                        &error,
+                                        None,
+                                        Some("Geração Ollama falhou"),
+                                    ),
+                                };
+                                if let Err(e) = saved {
+                                    eprintln!("Não foi possível salvar resultado Ollama: {e}");
+                                }
+                            }
+                        }
+                    }
+                });
+                return Ok(Json(json!(app.task(&id)?)));
             }
             app.db()?
                 .set(&t, "launching", "Iniciando sessão...", None, None)?;
@@ -200,6 +269,9 @@ async fn action(
             }
         }
         "refresh" | "stop" => {
+            if verb == "refresh" && t.provider == "ollama" {
+                return Ok(Json(json!(t)));
+            }
             if t.state != "session" {
                 return Err(conflict("Nenhuma sessão vinculada disponível."));
             }
@@ -221,7 +293,12 @@ async fn action(
             app.db()?.set(&t, state, &output, Some(session), event)?;
         }
         "approve" => {
-            if !unlocked || !matches!(t.state.as_str(), "pending" | "session" | "stopped") {
+            if !unlocked
+                || !matches!(
+                    t.state.as_str(),
+                    "pending" | "session" | "stopped" | "generated"
+                )
+            {
                 return Err(conflict(
                     "Aprove as etapas anteriores primeiro ou verifique o estado da sessão.",
                 ));
@@ -278,8 +355,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let runtime = Runtime {
         binary: std::env::var_os("YUS_BINARY").map(PathBuf::from),
         root: std::env::var_os("YUS_WORKSPACE_ROOT").map(PathBuf::from),
+        ollama_model: std::env::var("OLLAMA_MODEL").ok(),
+        ollama_port: std::env::var("OLLAMA_PORT")
+            .ok()
+            .map(|v| v.parse::<u16>())
+            .transpose()?,
     };
-    let configured = runtime.configured();
+    let configured = runtime.configured() || runtime.available("ollama");
     let app = App {
         store: Arc::new(Mutex::new(Store::open(&file)?)),
         runtime,
@@ -428,5 +510,116 @@ mod api_tests {
         );
         let (_, list) = send(&app, "GET", "/api/projects", json!(null), None).await;
         assert_eq!(list[0]["approved"], 2);
+    }
+    #[tokio::test]
+    async fn ollama_response_is_persisted_and_provider_validated() {
+        // A local HTTP fixture verifies the actual transport without downloading a model.
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let fake = Router::new().route(
+            "/api/generate",
+            post(|Json(body): Json<Value>| async move {
+                assert_eq!(body["model"], "test-model");
+                assert_eq!(body["stream"], false);
+                assert!(body["prompt"].as_str().unwrap().contains("API Rust"));
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                Json(json!({"done":true,"response":"Plano da API em Rust"}))
+            }),
+        );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, fake).await.unwrap();
+        });
+        let app = router(App {
+            store: Arc::new(Mutex::new(Store::open(":memory:").unwrap())),
+            runtime: Runtime {
+                ollama_model: Some("test-model".into()),
+                ollama_port: Some(port),
+                ..Runtime::default()
+            },
+            actions: Arc::new(tokio::sync::Mutex::new(())),
+        });
+        let (_, p) = send(
+            &app,
+            "POST",
+            "/api/projects",
+            json!({"name":"API","brief":"API Rust"}),
+            None,
+        )
+        .await;
+        let (_, project) = send(
+            &app,
+            "GET",
+            &format!("/api/projects/{}", p["id"].as_str().unwrap()),
+            json!(null),
+            None,
+        )
+        .await;
+        let id = project["tasks"][0]["id"].as_str().unwrap();
+        let url = |action: &str| format!("/api/tasks/{id}/{action}");
+        assert_eq!(
+            send(
+                &app,
+                "POST",
+                &url("provider"),
+                json!({"provider":"invalid"}),
+                None
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            send(
+                &app,
+                "POST",
+                &url("provider"),
+                json!({"provider":"codex"}),
+                None
+            )
+            .await
+            .1["provider"],
+            "codex"
+        );
+        assert_eq!(
+            send(
+                &app,
+                "POST",
+                &url("provider"),
+                json!({"provider":"ollama"}),
+                None
+            )
+            .await
+            .1["provider"],
+            "ollama"
+        );
+        assert_eq!(
+            send(&app, "POST", &url("launch"), json!({}), None).await.1["state"],
+            "running"
+        );
+        assert_eq!(
+            send(&app, "POST", &url("approve"), json!({}), None).await.0,
+            StatusCode::CONFLICT
+        );
+        let result = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                let (_, t) = send(&app, "POST", &url("refresh"), json!({}), None).await;
+                if t["state"] != "running" {
+                    break t;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(result["state"], "generated");
+        assert_eq!(result["model"], "test-model");
+        assert_eq!(result["output"], "Plano da API em Rust");
+        assert_eq!(
+            send(&app, "POST", &url("approve"), json!({}), None).await.1["state"],
+            "approved"
+        );
+        server.abort();
     }
 }

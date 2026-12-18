@@ -30,6 +30,8 @@ pub struct Task {
     pub session_id: Option<String>,
     pub output: String,
     pub updated_at: String,
+    pub provider: String,
+    pub model: Option<String>,
 }
 pub struct Store {
     conn: Connection,
@@ -61,6 +63,8 @@ fn task_row(r: &Row<'_>) -> rusqlite::Result<Task> {
         session_id: r.get(9)?,
         output: r.get(10)?,
         updated_at: r.get(11)?,
+        provider: r.get(12)?,
+        model: r.get(13)?,
     })
 }
 impl Store {
@@ -70,7 +74,25 @@ impl Store {
             CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY,name TEXT NOT NULL,brief TEXT NOT NULL,workspace TEXT NOT NULL,created_at TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY,project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,title TEXT NOT NULL,agent TEXT NOT NULL,objective TEXT NOT NULL,prompt TEXT NOT NULL,skills TEXT NOT NULL,position INTEGER NOT NULL,state TEXT NOT NULL DEFAULT 'pending',session_id TEXT,output TEXT NOT NULL DEFAULT '',updated_at TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS activity(id INTEGER PRIMARY KEY,project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,message TEXT NOT NULL,created_at TEXT NOT NULL);
-            UPDATE tasks SET state='uncertain' WHERE state='launching';")?;
+")?;
+        // Migrate databases from 0.1 without losing projects or existing Claude sessions.
+        let columns: Vec<String> = conn
+            .prepare("PRAGMA table_info(tasks)")?
+            .query_map([], |r| r.get(1))?
+            .collect::<rusqlite::Result<_>>()?;
+        if !columns.iter().any(|c| c == "provider") {
+            conn.execute(
+                "ALTER TABLE tasks ADD COLUMN provider TEXT NOT NULL DEFAULT 'claude'",
+                [],
+            )?;
+        }
+        if !columns.iter().any(|c| c == "model") {
+            conn.execute("ALTER TABLE tasks ADD COLUMN model TEXT", [])?;
+        }
+        conn.execute(
+            "UPDATE tasks SET state='uncertain' WHERE state IN ('launching','running')",
+            [],
+        )?;
         Ok(Self { conn })
     }
     pub fn create(
@@ -115,12 +137,12 @@ impl Store {
     }
     pub fn task(&self, id: &str) -> rusqlite::Result<Option<Task>> {
         self.conn
-            .query_row("SELECT * FROM tasks WHERE id=?", [id], task_row)
+            .query_row("SELECT id,project_id,title,agent,objective,prompt,skills,position,state,session_id,output,updated_at,provider,model FROM tasks WHERE id=?", [id], task_row)
             .optional()
     }
     pub fn tasks(&self, id: &str) -> rusqlite::Result<Vec<Task>> {
         self.conn
-            .prepare("SELECT * FROM tasks WHERE project_id=? ORDER BY position")?
+            .prepare("SELECT id,project_id,title,agent,objective,prompt,skills,position,state,session_id,output,updated_at,provider,model FROM tasks WHERE project_id=? ORDER BY position")?
             .query_map([id], task_row)?
             .collect()
     }
@@ -136,6 +158,24 @@ impl Store {
             |r| r.get(0),
         )?;
         Ok(n == 0)
+    }
+    pub fn select_provider(&mut self, t: &Task, provider: &str) -> rusqlite::Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("UPDATE tasks SET provider=?,model=NULL,session_id=NULL,output='',state='pending',updated_at=? WHERE id=?", params![provider,now(),t.id])?;
+        tx.execute(
+            "INSERT INTO activity(project_id,message,created_at) VALUES (?,?,?)",
+            params![
+                t.project_id,
+                format!("Provedor selecionado: {provider} · {}", t.title),
+                now()
+            ],
+        )?;
+        tx.commit()
+    }
+    pub fn set_model(&self, t: &Task, model: &str) -> rusqlite::Result<()> {
+        self.conn
+            .execute("UPDATE tasks SET model=? WHERE id=?", params![model, t.id])?;
+        Ok(())
     }
     pub fn set(
         &mut self,
@@ -177,5 +217,23 @@ mod tests {
         assert!(s.previous_approved(&t[1]).unwrap());
         assert_eq!(s.projects().unwrap()[0]["approved"], 1);
         assert_eq!(s.activity(&p.id).unwrap().len(), 2);
+    }
+    #[test]
+    fn migrates_legacy_task_without_losing_session() {
+        let path = std::env::temp_dir().join(format!("studio-migration-{}.sqlite", Uuid::new_v4()));
+        let legacy = Connection::open(&path).unwrap();
+        legacy.execute_batch("CREATE TABLE projects(id TEXT PRIMARY KEY,name TEXT NOT NULL,brief TEXT NOT NULL,workspace TEXT NOT NULL,created_at TEXT NOT NULL);
+            CREATE TABLE tasks(id TEXT PRIMARY KEY,project_id TEXT NOT NULL REFERENCES projects(id),title TEXT NOT NULL,agent TEXT NOT NULL,objective TEXT NOT NULL,prompt TEXT NOT NULL,skills TEXT NOT NULL,position INTEGER NOT NULL,state TEXT NOT NULL DEFAULT 'pending',session_id TEXT,output TEXT NOT NULL DEFAULT '',updated_at TEXT NOT NULL);
+            INSERT INTO projects VALUES('p','Legacy','Brief','repo','2026-01-01');
+            INSERT INTO tasks VALUES('t','p','Task','planner','Objective','Prompt','[]',0,'session','legacy-id','legacy output','2026-01-01');").unwrap();
+        drop(legacy);
+        let migrated = Store::open(path.to_str().unwrap()).unwrap();
+        let t = migrated.task("t").unwrap().unwrap();
+        assert_eq!(t.provider, "claude");
+        assert_eq!(t.session_id.as_deref(), Some("legacy-id"));
+        assert_eq!(t.output, "legacy output");
+        assert!(t.model.is_none());
+        drop(migrated);
+        std::fs::remove_file(path).unwrap();
     }
 }
