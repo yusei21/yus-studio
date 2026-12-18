@@ -13,3 +13,4 @@ jobs:
         run: rustup update stable && rustup default stable
       - run: cargo test --locked
       - run: cargo build --locked
+      - run: python3 test/smoke_pipeline.py

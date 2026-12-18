@@ -32,6 +32,8 @@ pub struct Task {
     pub updated_at: String,
     pub provider: String,
     pub model: Option<String>,
+    pub verified: bool,
+    pub run_id: Option<String>,
 }
 pub struct Store {
     conn: Connection,
@@ -65,6 +67,8 @@ fn task_row(r: &Row<'_>) -> rusqlite::Result<Task> {
         updated_at: r.get(11)?,
         provider: r.get(12)?,
         model: r.get(13)?,
+        verified: r.get(14)?,
+        run_id: r.get(15)?,
     })
 }
 impl Store {
@@ -88,6 +92,15 @@ impl Store {
         }
         if !columns.iter().any(|c| c == "model") {
             conn.execute("ALTER TABLE tasks ADD COLUMN model TEXT", [])?;
+        }
+        if !columns.iter().any(|c| c == "verified") {
+            conn.execute(
+                "ALTER TABLE tasks ADD COLUMN verified INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        if !columns.iter().any(|c| c == "run_id") {
+            conn.execute("ALTER TABLE tasks ADD COLUMN run_id TEXT", [])?;
         }
         conn.execute(
             "UPDATE tasks SET state='uncertain' WHERE state IN ('launching','running')",
@@ -125,7 +138,7 @@ impl Store {
         Ok(p)
     }
     pub fn projects(&self) -> rusqlite::Result<Vec<Value>> {
-        self.conn.prepare("SELECT projects.*, (SELECT COUNT(*) FROM tasks WHERE project_id=projects.id AND state='approved') FROM projects ORDER BY created_at DESC")?.query_map([],|r|{
+        self.conn.prepare("SELECT projects.*, (SELECT COUNT(*) FROM tasks WHERE project_id=projects.id AND state='approved' AND verified=1) FROM projects ORDER BY created_at DESC")?.query_map([],|r|{
             let p=project_row(r)?;let approved:i64=r.get(5)?;
             Ok(json!({"id":p.id,"name":p.name,"brief":p.brief,"workspace":p.workspace,"created_at":p.created_at,"approved":approved}))
         })?.collect()
@@ -137,12 +150,12 @@ impl Store {
     }
     pub fn task(&self, id: &str) -> rusqlite::Result<Option<Task>> {
         self.conn
-            .query_row("SELECT id,project_id,title,agent,objective,prompt,skills,position,state,session_id,output,updated_at,provider,model FROM tasks WHERE id=?", [id], task_row)
+            .query_row("SELECT id,project_id,title,agent,objective,prompt,skills,position,state,session_id,output,updated_at,provider,model,verified,run_id FROM tasks WHERE id=?", [id], task_row)
             .optional()
     }
     pub fn tasks(&self, id: &str) -> rusqlite::Result<Vec<Task>> {
         self.conn
-            .prepare("SELECT id,project_id,title,agent,objective,prompt,skills,position,state,session_id,output,updated_at,provider,model FROM tasks WHERE project_id=? ORDER BY position")?
+            .prepare("SELECT id,project_id,title,agent,objective,prompt,skills,position,state,session_id,output,updated_at,provider,model,verified,run_id FROM tasks WHERE project_id=? ORDER BY position")?
             .query_map([id], task_row)?
             .collect()
     }
@@ -153,7 +166,7 @@ impl Store {
     }
     pub fn previous_approved(&self, t: &Task) -> rusqlite::Result<bool> {
         let n: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM tasks WHERE project_id=? AND position<? AND state<>'approved'",
+            "SELECT COUNT(*) FROM tasks WHERE project_id=? AND position<? AND NOT (verified=1 AND state IN ('generated','approved'))",
             params![t.project_id, t.position],
             |r| r.get(0),
         )?;
@@ -161,7 +174,7 @@ impl Store {
     }
     pub fn select_provider(&mut self, t: &Task, provider: &str) -> rusqlite::Result<()> {
         let tx = self.conn.transaction()?;
-        tx.execute("UPDATE tasks SET provider=?,model=NULL,session_id=NULL,output='',state='pending',updated_at=? WHERE id=?", params![provider,now(),t.id])?;
+        tx.execute("UPDATE tasks SET provider=?,model=NULL,session_id=NULL,output='',state='pending',verified=0,run_id=NULL,updated_at=? WHERE id=?", params![provider,now(),t.id])?;
         tx.execute(
             "INSERT INTO activity(project_id,message,created_at) VALUES (?,?,?)",
             params![
@@ -172,9 +185,61 @@ impl Store {
         )?;
         tx.commit()
     }
-    pub fn set_model(&self, t: &Task, model: &str) -> rusqlite::Result<()> {
-        self.conn
-            .execute("UPDATE tasks SET model=? WHERE id=?", params![model, t.id])?;
+    pub fn set_workspace(&self, id: &str, path: &str) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE projects SET workspace=? WHERE id=?",
+            params![path, id],
+        )?;
+        Ok(())
+    }
+    pub fn start_run(&self, t: &Task, model: Option<&str>) -> rusqlite::Result<()> {
+        self.conn.execute("UPDATE tasks SET state='running',run_id=?,verified=0,model=?,session_id=NULL,output='',updated_at=? WHERE id=?",params![Uuid::new_v4().to_string(),model,now(),t.id])?;
+        Ok(())
+    }
+    pub fn append_log(&self, id: &str, line: &str) -> rusqlite::Result<()> {
+        self.conn.execute("UPDATE tasks SET output=substr(output || ? || char(10), -48000),updated_at=? WHERE id=? AND state='running'",params![line,now(),id])?;
+        Ok(())
+    }
+    pub fn finish_run(&mut self, t: &Task, success: bool, summary: &str) -> rusqlite::Result<()> {
+        let state = if success { "generated" } else { "failed" };
+        let tx = self.conn.transaction()?;
+        tx.execute("UPDATE tasks SET state=?,verified=?,output=substr(output || char(10) || ?, -48000),updated_at=? WHERE id=? AND state='running'",params![state,success,summary,now(),t.id])?;
+        tx.execute(
+            "INSERT INTO activity(project_id,message,created_at) VALUES (?,?,?)",
+            params![
+                t.project_id,
+                format!(
+                    "{} · {}",
+                    if success {
+                        "Execução concluída; revisão pendente"
+                    } else {
+                        "Execução falhou"
+                    },
+                    t.title
+                ),
+                now()
+            ],
+        )?;
+        tx.commit()
+    }
+    pub fn reopen_from(&mut self, t: &Task) -> rusqlite::Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("UPDATE tasks SET state='pending',verified=0,session_id=NULL,model=NULL,run_id=NULL,output='',updated_at=? WHERE project_id=? AND position>=?",params![now(),t.project_id,t.position])?;
+        tx.execute(
+            "INSERT INTO activity(project_id,message,created_at) VALUES (?,?,?)",
+            params![
+                t.project_id,
+                format!("Etapas reabertas a partir de {}", t.title),
+                now()
+            ],
+        )?;
+        tx.commit()
+    }
+    pub fn event(&self, project: &str, message: &str) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT INTO activity(project_id,message,created_at) VALUES (?,?,?)",
+            params![project, message, now()],
+        )?;
         Ok(())
     }
     pub fn set(
@@ -212,11 +277,13 @@ mod tests {
         assert_eq!(t.len(), 6);
         assert!(s.previous_approved(&t[0]).unwrap());
         assert!(!s.previous_approved(&t[1]).unwrap());
+        s.start_run(&t[0], None).unwrap();
+        s.finish_run(&t[0], true, "resultado").unwrap();
         s.set(&t[0], "approved", "", None, Some("Aprovação manual"))
             .unwrap();
         assert!(s.previous_approved(&t[1]).unwrap());
         assert_eq!(s.projects().unwrap()[0]["approved"], 1);
-        assert_eq!(s.activity(&p.id).unwrap().len(), 2);
+        assert_eq!(s.activity(&p.id).unwrap().len(), 3);
     }
     #[test]
     fn migrates_legacy_task_without_losing_session() {

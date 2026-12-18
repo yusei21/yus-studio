@@ -1,10 +1,10 @@
 const $=s=>document.querySelector(s);
 const content=$('#content'),createDialog=$('#createDialog'),detailDialog=$('#detailDialog');
-let projects=[],catalog=null,config={runtime:false},selected=null,current=null,view='projects',catalogTab='skills',query='',department='all',toastTimer;
+let projects=[],catalog=null,config={runtime:false},selected=null,current=null,view='projects',catalogTab='skills',query='',department='all',toastTimer,pipelineProvider='codex',pollBusy=false;
 const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const providerInfo=id=>config.providers?.find(p=>p.id===id)||{id,name:id,configured:false,needs_workspace:true};
 const date=v=>new Date(v).toLocaleString('pt-BR',{dateStyle:'short',timeStyle:'short'});
-const statusNames={pending:'Pendente',launching:'Iniciando',session:'Sessão vinculada',stopped:'Interrompida',approved:'Aprovada',uncertain:'Verificar início',running:'Gerando',generated:'Resposta pronta',failed:'Falhou'};
+const statusNames={pending:'Pendente',launching:'Iniciando',session:'Sessão vinculada',stopped:'Interrompida',approved:'Aprovada',uncertain:'Verificar início',running:'Executando',generated:'Revisar resultado',failed:'Falhou'};
 async function api(url,body){
   const res=await fetch(url,body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
   const value=await res.json();if(!res.ok)throw Error(value.error||'Falha na solicitação.');return value;
@@ -16,8 +16,8 @@ function nav(){
   document.querySelectorAll('.nav').forEach(b=>b.classList.toggle('active',b.dataset.view===view));
   $('#projectList').innerHTML=projects.map(p=>`<button class="project-nav ${view==='project'&&selected===p.id?'active':''}" data-project="${esc(p.id)}" title="${esc(p.name)}">${esc(p.name)}</button>`).join('');
   $('#runtimeDot').classList.toggle('on',config.runtime);
-  $('#runtimeLabel').textContent=config.runtime?'Runtime configurado':'Runtime não configurado';
-  $('#runtimeDetail').textContent=config.runtime?'Provedores configurados':'Planejamento manual';
+  $('#runtimeLabel').textContent=config.runtime?'Provedores detectados':'Sem provedores detectados';
+  $('#runtimeDetail').textContent='Configurações e diagnóstico';
   $('#crumb').textContent=view==='project'?(current?.project.name||'Projeto'):({projects:'Projetos',catalog:'Catálogo YUS',activity:'Atividade'}[view]||'Projetos');
 }
 function home(){
@@ -29,14 +29,25 @@ function home(){
 }
 function activityList(items){return items.length?`<ul class="activity">${items.map(a=>`<li><div>${esc(a.message)}<small>${esc(date(a.created_at))}</small></div></li>`).join('')}</ul>`:'<div class="panel-body"><p>Nenhuma atividade registrada.</p></div>';}
 function projectView(){
-  const {project:p,tasks,activity}=current;const approved=tasks.filter(t=>t.state==='approved').length;
-  const next=tasks.find(t=>t.state!=='approved');
+  const {project:p,tasks,activity,active}=current;
+  const executed=tasks.filter(t=>t.verified).length, approved=tasks.filter(t=>t.verified&&t.state==='approved').length;
+  const legacy=tasks.some(t=>t.state==='approved'&&!t.verified);
+  const next=tasks.find(t=>!t.verified),running=tasks.find(t=>t.state==='running');
+  const choices=(config.providers||[]).filter(x=>x.id!=='ollama');
+  if(!choices.some(x=>x.id===pipelineProvider&&x.configured))pipelineProvider=choices.find(x=>x.configured)?.id||'codex';
   content.innerHTML=`<div class="intro"><div><h1>${esc(p.name)}</h1><p>${esc(p.brief)}</p></div><button class="secondary" data-view="projects">← Projetos</button></div>
-    ${config.runtime?'':'<div class="notice"><strong>Modo manual.</strong> Planeje e aprove etapas localmente. Configure YUS 2.0 ou Ollama para executar com IA.</div>'}
-    <div class="metrics">${metric('Progresso',Math.round(approved/6*100)+'%',approved+' de 6 etapas',true)}${metric('Próxima etapa',next?next.position+1:'✓',next?.title||'Concluído')}${metric('Execuções com IA',tasks.filter(t=>t.session_id||t.model).length,'Sessões ou gerações')}${metric('Skills do plano',new Set(tasks.flatMap(t=>t.skills)).size,'Seleção por etapa')}</div>
-    <div class="workflow"><section class="panel"><div class="panel-header"><h2>Pipeline de desenvolvimento</h2><small>${approved}/6 aprovadas</small></div><div class="step-list">${tasks.map(t=>`<article class="step ${esc(t.state)}"><div class="step-icon">${t.state==='approved'?'✓':String(t.position+1).padStart(2,'0')}</div><div><h3>${esc(t.title)}</h3><p>${esc(t.objective)}</p><span class="agent">◈ ${esc(t.agent)} · ${esc(providerInfo(t.provider).name)}</span></div><div class="step-actions"><span class="state ${esc(t.state)}">${esc(statusNames[t.state]||t.state)}</span><button class="secondary sm" data-task="${esc(t.id)}">Detalhes →</button></div></article>`).join('')}</div></section>
-      <aside class="right-panel"><section class="panel"><div class="panel-header"><h2>Atividade</h2></div>${activityList(activity)}</section><section class="panel"><div class="panel-header"><h2>Workspace</h2></div><div class="panel-body"><p>Diretório: <strong>${esc(p.workspace||'Não configurado')}</strong></p><p>Claude e Codex usam worktrees do Git. Ollama gera respostas de texto. A aprovação é manual.</p></div></section><section class="panel"><div class="panel-header"><h2>Skills prioritárias</h2></div><div class="panel-body"><div class="chips">${[...new Set(tasks.flatMap(t=>t.skills))].map(s=>`<span class="chip">${esc(s)}</span>`).join('')}</div></div></section></aside>
+    ${legacy?'<div class="notice"><strong>Projeto antigo:</strong> as aprovações manuais sem evidência não contam como execução. Clique em Executar projeto para reabrir as etapas necessárias e desenvolver de verdade.</div>':''}
+    ${!config.runtime?'<div class="notice"><strong>Nenhum agente detectado.</strong> Abra Provedores de IA para verificar a instalação e atualizar o diagnóstico.</div>':''}
+    <div class="run-bar"><div><h2>${active?'Pipeline em execução':executed===6?'Execução concluída · revise os resultados':'Executar projeto'}</h2><p>${active?'Acompanhe os logs abaixo. O pipeline para se uma etapa falhar.':'O agente trabalha no mesmo Git em cada etapa. As aprovações são feitas após a execução.'}</p></div>
+      <div class="run-controls"><select id="pipelineProvider" aria-label="Provedor do pipeline" ${active?'disabled':''}>${choices.map(x=>`<option value="${esc(x.id)}" ${x.id===pipelineProvider?'selected':''} ${x.configured?'':'disabled'}>${esc(x.name)}${x.configured?'':' (ausente)'}</option>`).join('')}</select><button class="primary" data-run ${active||executed===6||!providerInfo(pipelineProvider).configured?'disabled':''}>${active?'Executando…':'▶ Executar projeto'}</button></div>
+    </div>
+    <div class="metrics">${metric('Execução',Math.round(executed/6*100)+'%',executed+' de 6 etapas verificadas',true)}${metric('Aprovação',approved+'/6','Resultados revisados')}${metric('Etapa atual',running?running.position+1:next?next.position+1:'✓',running?.title||next?.title||'Revisão final')}${metric('Skills',new Set(tasks.flatMap(t=>t.skills)).size,'Seleção por etapa')}</div>
+    <div class="workflow"><div class="left-stack"><section class="panel"><div class="panel-header"><h2>Pipeline de desenvolvimento</h2><small>${executed}/6 executadas</small></div><div class="step-list">${tasks.map(t=>`<article class="step ${esc(t.verified?t.state:t.state==='approved'?'uncertain':t.state)}"><div class="step-icon">${t.verified?'✓':String(t.position+1).padStart(2,'0')}</div><div><h3>${esc(t.title)}</h3><p>${esc(t.objective)}</p><span class="agent">◈ ${esc(t.agent)} · ${esc(providerInfo(t.provider).name)}</span></div><div class="step-actions"><span class="state ${esc(t.verified?t.state:t.state==='approved'?'uncertain':t.state)}">${esc(t.state==='approved'&&!t.verified?'Sem execução':statusNames[t.state]||t.state)}</span><button class="secondary sm" data-task="${esc(t.id)}">Detalhes →</button></div></article>`).join('')}</div></section>
+    <section class="panel"><div class="panel-header"><h2>Terminal de execução</h2><small>${active?'● Ao vivo':'Histórico'}</small></div><pre class="terminal" id="liveLog">${esc((running||[...tasks].reverse().find(t=>t.run_id))?.output||'Aguardando a primeira execução real.')}</pre></section></div>
+      <aside class="right-panel"><section class="panel"><div class="panel-header"><h2>Arquivos do projeto</h2><button class="secondary sm" data-files>Explorar →</button></div><div class="panel-body"><p>Visualize os arquivos e alterações Git produzidos pelos agentes.</p></div></section><section class="panel"><div class="panel-header"><h2>Workspace</h2></div><div class="panel-body"><p>Diretório: <strong>${esc(p.workspace||'Não configurado')}</strong></p><p>A pasta é criada no primeiro uso se não existir.</p></div></section><section class="panel"><div class="panel-header"><h2>Atividade</h2></div>${activityList(activity)}</section></aside>
     </div>`;
+  $('#pipelineProvider')?.addEventListener('change',e=>{pipelineProvider=e.target.value;});
+  const log=$('#liveLog');if(log&&active)log.scrollTop=log.scrollHeight;
 }
 function catalogView(){
   content.innerHTML=`<div class="intro"><div><h1>Catálogo YUS</h1><p>Explore agentes e skills disponíveis no repositório de origem.</p></div><a class="secondary" href="https://github.com/yusei21/yus" target="_blank" rel="noreferrer">Ver repositório ↗</a></div>
@@ -73,33 +84,40 @@ function newProject(example=false){
 function closeButton(){return '<button type="button" class="icon-btn close" aria-label="Fechar">×</button>';}
 function taskDetails(id){
   const t=current.tasks.find(t=>t.id===id);if(!t)return;
-  const unlocked=current.tasks.every(other=>other.position>=t.position||other.state==='approved');
-  const providers=config.providers||[];
-  const provider=providerInfo(t.provider);
-  const canChoose=['pending','stopped','failed'].includes(t.state);
-  const canLaunch=unlocked&&provider.configured&&(!provider.needs_workspace||Boolean(current.project.workspace))&&canChoose;
-  const canApprove=unlocked&&['pending','session','stopped','generated'].includes(t.state);
-  $('#detailBody').innerHTML=`<div class="dialog-header"><div><h2>${esc(t.title)}</h2><p>${esc(t.objective)} · ${esc(t.agent)}</p></div>${closeButton()}</div><span class="state ${esc(t.state)}">${esc(statusNames[t.state])}</span>${!unlocked?'<div class="detail-section"><p>Aprove as etapas anteriores para continuar.</p></div>':''}
-    <div class="detail-section"><h3>Provedor de IA</h3>
-      <select id="taskProvider" aria-label="Provedor de IA" ${canChoose?'':'disabled'}>${providers.map(p=>`<option value="${esc(p.id)}" ${t.provider===p.id?'selected':''}>${esc(p.name)}${p.configured?'':' — não configurado'}</option>`).join('')}</select>
-      ${canChoose?'<button class="secondary sm provider-save" data-act="provider">Salvar provedor</button>':''}
-      <p>${provider.configured?'Configuração disponível (a conexão será verificada na execução).':'Provedor não configurado. Veja a configuração do runtime.'}</p>
-      ${t.provider==='ollama'?'<p>Geração local de texto, sem edição automática do repositório.</p>':''}
-      ${(t.model||provider.model)?`<p>Modelo: <strong>${esc(t.model||provider.model)}</strong></p>`:''}
+  const unlocked=current.tasks.every(o=>o.position>=t.position||o.verified),provider=providerInfo(t.provider);
+  const canChoose=!current.active&&['pending','stopped','failed'].includes(t.state);
+  const canLaunch=unlocked&&provider.configured&&canChoose&&!(t.provider==='ollama'&&[2,3].includes(t.position));
+  const canApprove=!current.active&&unlocked&&t.verified&&t.state==='generated';
+  const canReopen=!current.active&&['approved','generated','failed'].includes(t.state);
+  detailDialog.dataset.kind='task';detailDialog.dataset.task=id;
+  $('#detailBody').innerHTML=`<div class="dialog-header"><div><h2>${esc(t.title)}</h2><p>${esc(t.objective)} · ${esc(t.agent)}</p></div>${closeButton()}</div><span class="state ${esc(t.state)}">${esc(t.state==='approved'&&!t.verified?'Aprovação antiga sem execução':statusNames[t.state])}</span>
+    ${!unlocked?'<div class="detail-section"><p>Execute as etapas anteriores para continuar.</p></div>':''}
+    <div class="detail-section"><h3>Provedor de IA</h3><select id="taskProvider" aria-label="Provedor de IA" ${canChoose?'':'disabled'}>${(config.providers||[]).map(p=>`<option value="${esc(p.id)}" ${t.provider===p.id?'selected':''}>${esc(p.name)}${p.configured?'':' — não detectado'}</option>`).join('')}</select>${canChoose?'<button class="secondary sm provider-save" data-act="provider">Salvar provedor</button>':''}
+    <p>${provider.configured?'CLI ou servidor detectado. Autenticação será verificada na execução.':'Abra Provedores de IA para instalar ou diagnosticar.'}</p>
+    ${t.provider==='ollama'?`<label>Modelo local<select id="taskModel" ${canChoose?'':'disabled'}>${(provider.models||[]).map(m=>`<option value="${esc(m)}" ${m===(t.model||provider.model)?'selected':''}>${esc(m)}</option>`).join('')}</select></label><p>Ollama gera texto; não implementa nem executa testes.</p>`:''}
     </div>
     <div class="detail-section"><h3>Skills sugeridas</h3><div class="chips">${t.skills.map(s=>`<span class="chip">${esc(s)}</span>`).join('')}</div></div>
-    <div class="detail-section"><h3>Instrução do agente</h3><pre>${esc(t.prompt)}</pre><button class="secondary sm" data-copy="${esc(t.id)}">Copiar instrução</button></div>
-    ${t.session_id?`<div class="detail-section"><h3>Sessão YUS</h3><pre>${esc(t.session_id)}</pre></div>`:''}
-    ${t.output?`<div class="detail-section"><h3>Última resposta da IA / runtime</h3><pre>${esc(t.output)}</pre></div>`:''}
-    ${!provider.configured?'<div class="detail-section"><p>Veja as instruções de configuração pelo botão de ajuda. Você também pode executar externamente e aprovar o resultado manualmente.</p></div>':''}
-    ${t.state==='uncertain'?'<div class="detail-section"><p>Confira o runtime ou servidor Ollama antes de redefinir a tarefa. Não repita a execução sem verificar.</p></div>':''}
-    <div class="dialog-footer">${t.state==='session'?'<button class="secondary" data-act="refresh">Atualizar status</button><button class="secondary" data-act="stop">Interromper</button>':t.state==='running'?'<button class="secondary" data-act="refresh">Consultar resposta</button>':''}${t.state==='uncertain'?'<button class="secondary" data-act="reset">Redefinir</button>':''}${canLaunch?'<button class="secondary" data-act="launch">'+(t.provider==='ollama'?'Gerar resposta':'Iniciar sessão')+'</button>':''}${canApprove?'<button class="primary" data-act="approve">Aprovar etapa</button>':''}</div>`;
-  detailDialog.dataset.task=id;if(!detailDialog.open)detailDialog.showModal();
+    <div class="detail-section"><h3>Instrução</h3><pre>${esc(t.prompt)}</pre><button class="secondary sm" data-copy="${esc(t.id)}">Copiar instrução</button></div>
+    <div class="detail-section"><h3>Logs e resultado</h3><pre class="terminal" id="taskLog">${esc(t.output||'Nenhuma execução registrada.')}</pre></div>
+    ${t.state==='uncertain'?'<p>Confira o terminal e os processos antes de redefinir.</p>':''}
+    <div class="dialog-footer">${t.state==='session'&&!current.active?'<button class="secondary" data-act="refresh">Atualizar sessão antiga</button><button class="secondary" data-act="stop">Interromper sessão antiga</button>':''}
+    ${t.state==='uncertain'?'<button class="secondary" data-act="reset">Redefinir</button>':''}
+    ${canReopen?'<button class="secondary" data-act="reopen">Reabrir etapa</button>':''}
+    ${canLaunch?'<button class="primary" data-act="launch">'+(t.provider==='ollama'?'Gerar resposta':'Executar etapa')+'</button>':''}
+    ${canApprove?'<button class="primary" data-act="approve">Aprovar resultado</button>':''}</div>`;
+  if(!detailDialog.open)detailDialog.showModal();
+  if(current.active){let log=$('#taskLog');log.scrollTop=log.scrollHeight;}
 }
-function runtimeHelp(){
-  $('#detailBody').innerHTML=`<div class="dialog-header"><div><h2>Provedores de IA</h2><p>Configure o provedor que deseja usar.</p></div>${closeButton()}</div><div class="detail-section"><p>Compile o binário do YUS 2.0 e configure as variáveis locais antes de iniciar o Studio. Claude Code ou Codex autenticado e o Git devem estar disponíveis.</p><pre>YUS_BINARY=/caminho/para/yus-tui YUS_WORKSPACE_ROOT=/caminho/para/projetos cargo run --locked</pre><p>Para Ollama, instale o aplicativo, execute o servidor e baixe um modelo local.</p><pre>ollama pull qwen2.5-coder:7b
-OLLAMA_MODEL=qwen2.5-coder:7b cargo run --locked</pre><p>O Studio não instala agentes nem executa sem sua confirmação.</p><a href="https://github.com/yusei21/yus/tree/main/yus2" target="_blank" rel="noreferrer" class="secondary">Documentação YUS 2.0 ↗</a></div>`;
-  detailDialog.showModal();
+async function runtimeHelp(){
+  detailDialog.dataset.kind='settings';config=await api('/api/config');nav();
+  $('#detailBody').innerHTML=`<div class="dialog-header"><div><h2>Provedores de IA</h2><p>Diagnóstico local e autenticação.</p></div>${closeButton()}</div><div class="detail-section"><p>Workspace: ${esc(config.workspace_root||'Não configurado')}</p></div>${config.providers.map(p=>`<div class="detail-section provider-card"><h3>${esc(p.name)} <span class="state ${p.configured?'approved':'failed'}">${p.configured?'Detectado':'Não detectado'}</span></h3><p>${esc(p.version||((p.models||[]).join(', '))||'Instale o provedor e execute o comando abaixo.')}</p><pre>${esc(p.id==='codex'?'codex login':p.id==='claude'?'claude':'ollama serve\nollama pull qwen2.5-coder:7b')}</pre></div>`).join('')}<div class="detail-section"><p>Faça login no terminal. O painel não recebe senhas nem chaves. A detecção não confirma autenticação ou saldo.</p><button class="secondary" data-diagnose>Atualizar diagnóstico</button></div>`;
+  if(!detailDialog.open)detailDialog.showModal();
+}
+async function showFiles(){
+  detailDialog.dataset.kind='files';
+  const data=await api('/api/projects/'+selected+'/files');
+  $('#detailBody').innerHTML=`<div class="dialog-header"><div><h2>Arquivos gerados</h2><p>${esc(current.project.workspace)}</p></div>${closeButton()}</div><div class="detail-section"><h3>Git status</h3><pre>${esc(data.status||'Sem alterações pendentes.')}</pre></div><div class="file-list">${data.files?.length?data.files.map(f=>`<button class="file-row" data-file="${esc(f)}">${esc(f)} ↗</button>`).join(''):'<p>Nenhum arquivo disponível ainda.</p>'}</div><div class="detail-section" id="filePreview"></div>`;
+  if(!detailDialog.open)detailDialog.showModal();
 }
 document.addEventListener('click',async e=>{
   const b=e.target.closest('button');if(!b)return;
@@ -107,7 +125,13 @@ document.addEventListener('click',async e=>{
     if(b.classList.contains('close'))return b.closest('dialog').close();
     if(b.id==='newTop'||b.id==='newSide'||b.hasAttribute('data-new'))return newProject();
     if(b.hasAttribute('data-example'))return newProject(true);
-    if(b.id==='runtimeHelp')return runtimeHelp();
+    if(b.id==='runtimeHelp'||b.hasAttribute('data-diagnose'))return await runtimeHelp();
+    if(b.hasAttribute('data-files'))return await showFiles();
+    if(b.dataset.file){const data=await api('/api/projects/'+selected+'/preview?path='+encodeURIComponent(b.dataset.file));$('#filePreview').innerHTML='<h3>'+esc(b.dataset.file)+'</h3><pre>'+esc(data.content)+'</pre>';return;}
+    if(b.hasAttribute('data-run')){
+      if(!confirm('Executar as etapas restantes com '+providerInfo(pipelineProvider).name+'? O agente poderá editar arquivos e consumir créditos. Aprovações antigas sem execução serão reabertas.'))return;
+      b.disabled=true;try{await api('/api/projects/'+selected+'/run',{provider:pipelineProvider});await reload();toast('Pipeline iniciado.');}finally{b.disabled=false;}return;
+    }
     if(b.dataset.project)return await openProject(b.dataset.project);
     if(b.dataset.view){view=b.dataset.view;await render();return;}
     if(b.dataset.tab){catalogTab=b.dataset.tab;query='';department='all';return catalogView();}
@@ -115,16 +139,17 @@ document.addEventListener('click',async e=>{
     if(b.dataset.copy){const t=current.tasks.find(t=>t.id===b.dataset.copy);await navigator.clipboard.writeText(t.prompt);return toast('Instrução copiada.');}
     if(b.dataset.act){
       const verb=b.dataset.act,id=detailDialog.dataset.task;
-      if(verb==='approve'&&!confirm('Confirma que revisou o resultado desta etapa e que nenhuma sessão dela ainda está executando? A aprovação é manual.'))return;
+      if(verb==='approve'&&!confirm('Confirma que revisou o resultado e os arquivos desta etapa?'))return;
       const t=current.tasks.find(t=>t.id===id);
       const chosen=$('#taskProvider')?.value;
       if(verb==='launch'&&chosen!==t.provider){toast('Salve o provedor antes de iniciar.',true);return;}
-      if(verb==='launch'&&!confirm(t.provider==='ollama'?'Enviar a instrução ao Ollama configurado? O modelo gera uma resposta de texto.':'Iniciar '+providerInfo(t.provider).name+' no worktree deste projeto? A execução pode consumir créditos do provedor.'))return;
+      if(verb==='launch'&&!confirm(t.provider==='ollama'?'Enviar a instrução ao Ollama configurado? O modelo gera uma resposta de texto.':'Iniciar '+providerInfo(t.provider).name+' no repositório deste projeto? A execução pode consumir créditos do provedor.'))return;
       if(verb==='provider'&&t.state!=='pending'&&chosen!==t.provider&&!confirm('Trocar provedor limpa o resultado anterior desta etapa. Continuar?'))return;
+      if(verb==='reopen'&&!confirm('Reabrir esta etapa e as seguintes? Os registros de resultado serão limpos, mas os arquivos do Git serão preservados.'))return;
       if(verb==='reset'&&!confirm('Você verificou que não há execução desta tarefa em andamento?'))return;
       if(verb==='stop'&&!confirm('Interromper a sessão vinculada?'))return;
       detailDialog.querySelectorAll('button').forEach(x=>x.disabled=true);
-      try{await api('/api/tasks/'+id+'/'+verb,verb==='provider'?{provider:chosen}:{});toast('Etapa atualizada.');}catch(err){toast(err.message,true);}
+      try{await api('/api/tasks/'+id+'/'+verb,verb==='provider'?{provider:chosen}:verb==='launch'?{model:$('#taskModel')?.value}:{});toast('Etapa atualizada.');}catch(err){toast(err.message,true);}
       await reload();taskDetails(id);
     }
   }catch(err){toast(err.message,true);}
@@ -134,4 +159,13 @@ $('#createForm').addEventListener('submit',async e=>{
   try{const p=await api('/api/projects',Object.fromEntries(new FormData(e.target)));createDialog.close();projects=await api('/api/projects');await openProject(p.id);toast('Projeto criado.');}
   catch(err){toast(err.message,true);}finally{submit.disabled=false;}
 });
+setInterval(async()=>{
+  if(pollBusy||view!=='project'||!selected||!current?.active)return;
+  pollBusy=true;const id=selected;
+  try{const next=await api('/api/projects/'+id);if(selected!==id||view!=='project')return;
+    const wasActive=current.active;current=next;projectView();
+    if(detailDialog.open&&detailDialog.dataset.kind==='task')taskDetails(detailDialog.dataset.task);
+    if(wasActive&&!next.active){projects=await api('/api/projects');nav();toast('Execução finalizada. Confira os resultados.');}
+  }catch(e){console.warn(e.message);}finally{pollBusy=false;}
+},1500);
 try{[catalog,config,projects]=await Promise.all([api('/api/catalog'),api('/api/config'),api('/api/projects')]);await render();}catch(err){content.textContent='Não foi possível carregar o workspace: '+err.message;}

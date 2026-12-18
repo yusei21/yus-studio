@@ -1,4 +1,4 @@
-use crate::store::{Project, Task};
+use crate::store::Project;
 use std::{
     path::{Path, PathBuf},
     time::Duration,
@@ -13,16 +13,6 @@ pub struct Runtime {
     pub ollama_port: Option<u16>,
 }
 impl Runtime {
-    pub fn configured(&self) -> bool {
-        self.binary.is_some() && self.root.is_some()
-    }
-    pub fn available(&self, provider: &str) -> bool {
-        match provider {
-            "claude" | "codex" => self.configured(),
-            "ollama" => self.ollama_model.as_deref().is_some_and(valid_model),
-            _ => false,
-        }
-    }
     fn workspace(&self, relative: &str) -> Result<PathBuf, String> {
         let root = self
             .root
@@ -64,37 +54,6 @@ impl Runtime {
         let binary = self.binary.as_ref().ok_or("Configure YUS_BINARY.")?;
         let cwd = self.workspace(&project.workspace)?;
         Self::run(binary, &cwd, args).await
-    }
-    pub async fn launch(&self, p: &Project, t: &Task) -> Result<(String, String), String> {
-        if !matches!(t.provider.as_str(), "claude" | "codex") {
-            return Err("Provedor de sessão inválido.".into());
-        }
-        let cwd = self.workspace(&p.workspace)?;
-        let inside = Self::run(
-            Path::new("git"),
-            &cwd,
-            &["rev-parse", "--is-inside-work-tree"],
-        )
-        .await?;
-        if inside.trim() != "true" {
-            return Err("O projeto precisa ser um repositório Git.".into());
-        }
-        let output = self
-            .call(
-                p,
-                &[
-                    "start",
-                    "--task",
-                    &t.prompt,
-                    "--agent",
-                    &t.provider,
-                    "--worktree",
-                ],
-            )
-            .await?;
-        let id=output.lines().find_map(|l|l.trim().strip_prefix("Session started: ")).map(str::trim).filter(|id|valid_id(id))
-            .ok_or("O runtime não retornou um ID de sessão reconhecível. Consulte suas sessões no terminal.")?.to_owned();
-        Ok((id, output))
     }
     pub async fn generate(&self, model: &str, prompt: &str) -> Result<String, String> {
         if !valid_model(model) {
@@ -180,43 +139,5 @@ mod tests {
         assert!(runtime.workspace(".").is_ok());
         assert!(runtime.workspace("..").is_err());
         assert!(runtime.workspace("/").is_err());
-    }
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn codex_launch_passes_harness_to_yus_without_shell() {
-        use std::os::unix::fs::PermissionsExt;
-        let root = std::env::temp_dir().join(format!("studio-codex-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&root).unwrap();
-        let repo = root.join("repo");
-        std::fs::create_dir(&repo).unwrap();
-        assert!(
-            std::process::Command::new("git")
-                .args(["init", "-q"])
-                .current_dir(&repo)
-                .status()
-                .unwrap()
-                .success()
-        );
-        let fake = root.join("yus");
-        std::fs::write(&fake, r#"#!/bin/sh
-[ "$1" = start ] && [ "$2" = --task ] && [ "$4" = --agent ] && [ "$5" = codex ] && [ "$6" = --worktree ] || exit 2
-printf 'Session started: fake-codex-123\n'
-"#).unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let mut store = crate::store::Store::open(":memory:").unwrap();
-        let p = store
-            .create("Test".into(), "API Rust".into(), "repo".into())
-            .unwrap();
-        let t = store.tasks(&p.id).unwrap().remove(0);
-        store.select_provider(&t, "codex").unwrap();
-        let selected = store.task(&t.id).unwrap().unwrap();
-        let runtime = Runtime {
-            binary: Some(fake),
-            root: Some(root.clone()),
-            ..Runtime::default()
-        };
-        let result = runtime.launch(&p, &selected).await;
-        std::fs::remove_dir_all(root).unwrap();
-        assert_eq!(result.unwrap().0, "fake-codex-123");
     }
 }

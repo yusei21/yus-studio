@@ -1,12 +1,8 @@
-# YUS Studio
+# YUS Studio 0.3.0
 
-Workspace web local para transformar uma ideia em um plano de desenvolvimento com agentes e skills do [YUS](https://github.com/yusei21/yus).
-
-**MVP 0.2.0** — aplicação Rust (Axum + Tokio) com SQLite embutido e interface responsiva em HTML, CSS e JavaScript. Não precisa de Node.js, Python, servidor de banco ou chave de API para o modo de planejamento.
+Workspace web local em Rust (Axum/Tokio/SQLite), com catálogo do [YUS](https://github.com/yusei21/yus), execução de agentes de código e revisão humana.
 
 ## Executar
-
-Instale o Rust estável com [rustup](https://rustup.rs/), então execute:
 
 ```sh
 git clone https://github.com/yusei21/yus-studio.git
@@ -14,96 +10,51 @@ cd yus-studio
 cargo run --locked
 ```
 
-Abra **http://127.0.0.1:4173**. Crie um projeto (ou use o exemplo) e confira seis etapas: planejamento, arquitetura, implementação, testes, revisão e segurança. Cada tarefa inclui agente, skills, seletor de provedor e instrução pronta para copiar. As etapas são aprovadas manualmente em ordem; a aprovação registra uma decisão humana, não uma execução de IA.
+Acesse http://127.0.0.1:4173. Se a porta estiver em uso, pare o servidor antigo ou use `env PORT=4174 cargo run --locked`.
 
-- Projetos, tarefas e histórico são persistidos em `data/studio.sqlite`.
-- Catálogo pesquisável: snapshot com 71 agentes e 328 skills, organizado nos 18 departamentos do YUS. Os links abrem os arquivos originais.
-- O servidor escuta apenas em 127.0.0.1. Não exponha à internet nem use como servidor multiusuário: não há autenticação.
-- Porta alternativa: `PORT=8080 cargo run --locked`; banco alternativo: `STUDIO_DB=/caminho/studio.sqlite cargo run --locked`.
+Para usar seus próprios repositórios:
 
-## Provedores de IA
-
-Em **Detalhes** de cada etapa, selecione o provedor e clique em **Salvar provedor**. A seleção é guardada no SQLite. Bancos da versão 0.1 são migrados automaticamente e mantêm Claude Code como padrão.
-
-| Provedor | Integração | Resultado |
-|---|---|---|
-| Claude Code | CLI YUS 2.0 | Sessão de agente, worktree e status |
-| OpenAI Codex | CLI YUS 2.0 | Sessão de agente, worktree e status |
-| Ollama | API HTTP local | Resposta textual, armazenada na etapa |
-
-### Claude Code e Codex via YUS 2.0
-
-O [runtime YUS 2.0](https://github.com/yusei21/yus/tree/main/yus2) precisa ser instalado separadamente. O Studio não inclui o runtime Rust upstream nem credenciais do provedor.
-
-1. Clone o repositório original, configure Claude Code ou Codex (CLI instalado e autenticado) e o YUS conforme a documentação upstream. Compile o runtime:
-
-   ```sh
-   git clone https://github.com/yusei21/yus.git
-   cd yus/yus2
-   cargo build --locked
-   ```
-
-2. Configure o Studio com os caminhos absolutos do executável e de uma pasta que contém seus repositórios Git:
-
-   ```sh
-   cd /caminho/para/yus-studio
-   YUS_BINARY=/caminho/para/yus/yus2/target/debug/yus-tui \
-   YUS_WORKSPACE_ROOT=/caminho/para/meus-projetos \
-   cargo run --locked
-   ```
-
-3. Crie um projeto com o diretório relativo de um repositório Git existente dentro de YUS_WORKSPACE_ROOT. Abra a primeira etapa, selecione Claude Code ou Codex, salve o provedor, revise a instrução e clique em **Iniciar sessão**. O Studio chama `start --task … --agent claude --worktree` ou `start --task … --agent codex --worktree`, guarda o ID real retornado pelo YUS e permite consultar `status` e solicitar `stop`. O status e a saída são exibidos nos detalhes.
-4. Confira a sessão e o código produzido antes de aprovar a etapa. Em caso de início incerto, confira o terminal do YUS antes de redefinir a tarefa. A execução pode consumir créditos do provedor.
-
-As chamadas utilizam argumentos estruturados, sem shell, e o caminho de trabalho é canonicalizado e limitado à pasta configurada. O Studio não publica alterações remotas. O YUS continuará responsável pela autenticação, configuração, permissões, sessões e worktrees de seus agentes.
-
-### Ollama (modelo local)
-
-1. Instale [Ollama](https://ollama.com/) e inicie o daemon em modo somente local (se já estiver em execução, configure e reinicie-o):
-
-   ```sh
-   OLLAMA_NO_CLOUD=1 ollama serve
-   ```
-
-2. Em outro terminal, baixe um modelo compatível com seu computador. Exemplo:
-
-   ```sh
-   ollama pull qwen2.5-coder:7b
-   ```
-
-3. Inicie o Studio:
-
-   ```sh
-   OLLAMA_MODEL=qwen2.5-coder:7b cargo run --locked
-   ```
-
-4. Selecione **Ollama (local)** em uma etapa, salve e clique em **Gerar resposta**. Não é necessário um diretório Git. A geração roda em segundo plano; clique em **Consultar resposta** para ver o resultado e aprová-lo manualmente.
-
-O Studio usa `POST http://127.0.0.1:11434/api/generate`, sem proxy ou redirecionamento, com o modelo configurado no servidor. Para outro porto local, utilize `OLLAMA_PORT`. Não solicita download automático nem exige API key. Configure o próprio daemon em modo somente local para evitar modelos em nuvem (veja [FAQ do Ollama](https://docs.ollama.com/faq)). A geração tem limite de cinco minutos e até 4096 tokens previstos; não é cancelável pelo painel. O Ollama funciona como assistente textual: ele não lê o repositório, não roda comandos, não modifica arquivos e não executa as skills do YUS automaticamente. As respostas precisam de revisão humana.
-
-**Limites:** a integração usa a CLI upstream alpha e um agente por etapa, não um swarm autônomo. Não interpreta automaticamente os resultados do agente, não mede tokens/custos, não faz deploy, não sincroniza commits com GitHub. Atualização de status e validação de resultados são manuais; etapas podem ser aprovadas sem execução real no modo manual. O endpoint local não é um sandbox para o agente, que conserva as permissões do ambiente onde é executado.
-
-## Arquitetura
-
-```text
-public/            Painel web estático (servido pelo binário Rust)
-src/main.rs        Servidor HTTP, API e verificação de origem
-src/store.rs       Persistência SQLite e auditoria
-src/workflow.rs    Plano, agentes e skills
-src/runtime.rs     Adaptadores CLI YUS 2.0 e HTTP Ollama
-src/catalog.json   Snapshot do catálogo de origem
-.github/workflows  CI de build e testes
+```sh
+env PORT=4174 YUS_WORKSPACE_ROOT="$HOME/Documents/workspace" cargo run --locked
 ```
+
+Sem a variável, o Studio cria `projects/` no diretório atual. Dados persistidos em `data/studio.sqlite` (alternativa: STUDIO_DB). Faça backup do banco antes de atualizar. As migrações preservam os projetos e registros antigos; aprovações manuais antigas sem evidência não contam como execução.
+
+## Provedores
+
+Abra **Provedores de IA** para detectar a instalação e atualizar o diagnóstico. A presença da CLI não garante que a conta está autenticada.
+
+- **Codex:** instale a [CLI oficial](https://github.com/openai/codex), execute `codex login` ou `codex` no terminal e autentique. O Studio executa `codex exec --json --sandbox workspace-write` no diretório do projeto.
+- **Claude Code:** instale a [CLI oficial](https://code.claude.com/docs/en/setup), execute `claude` no terminal e autentique. O Studio usa modo não interativo com `stream-json` e `acceptEdits`; permissões de ferramentas continuam aplicáveis. Não usa bypass de permissões.
+- **Ollama:** instale e inicie o servidor local em modo somente local, baixe um modelo (ex.: `ollama pull qwen2.5-coder:7b`) e atualize o diagnóstico. O painel lista modelos via `/api/tags` e permite escolher o modelo por etapa. Use `OLLAMA_NO_CLOUD=1 ollama serve` para desativar recursos em nuvem. `OLLAMA_PORT` define a porta local (11434 padrão); `OLLAMA_MODEL` define preferência. Apenas gera texto, sem ferramentas; não é aceito para implementação, testes ou pipeline completo.
+
+Não é necessário compilar o YUS 2.0 para novas execuções. O Studio reutiliza a autenticação e configurações das CLIs. Não recebe senhas nem chaves. `STUDIO_CODEX_BIN` e `STUDIO_CLAUDE_BIN` podem apontar para executáveis confiáveis, se fora do PATH. Sessões do YUS 2.0 criadas em releases anteriores ainda podem ser consultadas/interrompidas com YUS_BINARY e YUS_WORKSPACE_ROOT.
+
+## Fluxo
+
+1. Crie um projeto; deixe o diretório em branco para um novo workspace ou aponte uma pasta relativa sob a raiz configurada. O servidor cria o Git e um commit inicial vazio na primeira execução quando necessário. Pastas existentes não vazias sem Git são recusadas.
+2. Escolha Codex ou Claude no seletor principal e clique **Executar projeto**. Confirme a execução. O pipeline inicia planejamento, arquitetura, implementação, testes, revisão e segurança sequencialmente, no mesmo repositório. Cada etapa recebe um resumo das anteriores.
+3. Veja o terminal com logs atualizados a cada 1,5 s e abra **Arquivos do projeto** para ver os arquivos e estado do Git.
+4. A execução deve terminar com evento de sucesso da CLI. A implementação também precisa produzir alterações de código detectáveis e a etapa de testes exige um evento de comando de teste reconhecido concluído com sucesso (ex.: cargo test, npm test, pytest). Em caso de falha, o pipeline para; confira o erro e execute novamente. Aprovações exigem execução real confirmada. Revise os resultados manualmente.
+5. **Reabrir etapa** redefine a etapa e as seguintes (sem apagar arquivos no Git); use para reexecutar. Projetos antigos com aprovação manual sem execução podem ser reexecutados pelo botão principal.
+
+O progresso de execução é separado de aprovação. A execução bem-sucedida não garante correção funcional, segurança ou que todos os testes passaram; inspecione os logs, os comandos e arquivos. A execução pode consumir créditos dos provedores. Uma etapa pode demorar até 15 minutos; Ollama até 5 minutos. Não há cancelamento de novas execuções pelo painel. Sessões interrompidas por encerramento do Studio ficam incertas e requerem verificação antes de repetir.
+
+## Segurança e limites
+
+- Servidor local (127.0.0.1). Não exponha à internet; não há autenticação multiusuário.
+- Execute somente repositórios que você confia. Os agentes mantêm suas permissões locais; o Studio não é um sandbox adicional. Use permissões restritas nas CLIs. Nenhuma publicação remota é iniciada pelo Studio.
+- O catálogo contém 71 agentes e 328 skills do YUS. Os nomes são sugestões de papéis e workflows; instale os componentes do YUS nas CLIs se quiser usar suas instruções completas.
+- A visualização de arquivos limita o conteúdo a arquivos de texto dentro do repositório e ignora nomes ocultos e alguns padrões sensíveis. Não é um mecanismo de classificação de dados secretos.
 
 ## Testes
 
 ```sh
 cargo test --locked
 cargo build --locked
+python3 test/smoke_pipeline.py
 ```
 
-Os testes usam uma CLI YUS simulada para validar os argumentos do Codex e um servidor HTTP local de teste para verificar o protocolo Ollama. Não exigem conta, chave de API nem download de modelos.
+A integração usa fixtures locais que simulam CLI/servidor, sem contas ou download de modelos reais.
 
-## Licença e atribuição
-
-MIT. O catálogo foi derivado de `manifests/skill-departments.json` e dos nomes de arquivos da pasta `agents/` de [yusei21/yus](https://github.com/yusei21/yus). Consulte [NOTICE.md](NOTICE.md) e o [NOTICE upstream](https://github.com/yusei21/yus/blob/main/NOTICE.md).
+MIT. Consulte [NOTICE.md](NOTICE.md) para atribuição ao YUS original.

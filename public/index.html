@@ -15,7 +15,7 @@
     <nav aria-label="Navegação principal">
       <button class="nav active" data-view="projects"><span>▦</span> Projetos</button>
       <button class="nav" data-view="catalog"><span>◈</span> Catálogo YUS</button>
-      <button class="nav" data-view="activity"><span>◷</span> Atividade</button>
+      <button class="nav" data-view="activity"><span>◷</span> Atividade</button><button class="nav" id="runtimeHelpNav" data-diagnose><span>⚙</span> Provedores de IA</button>
     </nav>
     <div class="side-projects"><div class="side-label">SEUS PROJETOS</div><div id="projectList"></div><button class="new-side" id="newSide">＋ Novo projeto</button></div>
     <div class="side-bottom"><div class="runtime-dot" id="runtimeDot"></div><div><strong id="runtimeLabel">Verificando runtime</strong><small id="runtimeDetail">YUS 2.0</small></div><button id="runtimeHelp" class="icon-btn" title="Configuração do runtime" aria-label="Configuração do runtime">?</button></div>
@@ -30,7 +30,7 @@
     <div class="dialog-header"><div><h2>Novo projeto</h2><p>Descreva o que você quer construir.</p></div><button type="button" class="icon-btn close" aria-label="Fechar">×</button></div>
     <label>Nome do projeto<input name="name" required maxlength="100" placeholder="Ex.: API de tarefas"></label>
     <label>Descrição<textarea name="brief" rows="5" maxlength="4000" required placeholder="Objetivo, requisitos e critérios de aceitação..."></textarea></label>
-    <label>Diretório local <span class="muted">(opcional)</span><input name="workspace" maxlength="500" placeholder="Ex.: meus-projetos/api-tarefas"><small>Relativo a YUS_WORKSPACE_ROOT. Necessário para executar o runtime.</small></label>
+    <label>Diretório local <span class="muted">(opcional)</span><input name="workspace" maxlength="500" placeholder="Ex.: meus-projetos/api-tarefas"><small>Deixe em branco para criar automaticamente um repositório Git; ou informe uma pasta dentro do workspace.</small></label>
     <div class="dialog-footer"><button type="button" class="secondary close">Cancelar</button><button class="primary" type="submit">Criar plano →</button></div>
   </form>
 </dialog>
